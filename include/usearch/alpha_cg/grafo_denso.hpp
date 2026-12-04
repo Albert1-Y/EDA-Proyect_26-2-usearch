@@ -9,6 +9,13 @@
 #include <random>
 #include <vector>
 
+// paralelizar
+#include <omp.h>
+#include <cstdint>
+#include <atomic>
+#include <mutex>
+#include <cstdint>
+
 #include "types.hpp"
 
 namespace eda {
@@ -29,6 +36,7 @@ struct EstadisticasGrafoDenso {
 };
 
 // fuerza bruta
+/*
 template <class Distancias>
 std::vector<std::vector<slot_t>> grafo_denso_exacto(std::size_t cantidad_nodos, std::size_t k,
                                                     Distancias const& distancias,
@@ -50,6 +58,43 @@ std::vector<std::vector<slot_t>> grafo_denso_exacto(std::size_t cantidad_nodos, 
         *estadisticas = {};
         estadisticas->distancias_calculadas = cantidad_nodos * (cantidad_nodos ? cantidad_nodos - 1 : 0);
     }
+    return grafo;
+}*/
+
+template <class Distancias>
+std::vector<std::vector<slot_t>> grafo_denso_exacto(std::size_t cantidad_nodos,  std::size_t k,
+                                                    Distancias const& distancias,
+                                                    EstadisticasGrafoDenso* estadisticas = nullptr)
+{
+    std::vector<std::vector<slot_t>> grafo(cantidad_nodos);
+
+    #pragma omp parallel
+    {
+        std::vector<Neighbor> todos;
+
+        #pragma omp for schedule(dynamic)
+        for (std::int64_t p = 0; p < static_cast<std::int64_t>(cantidad_nodos); ++p)
+        {
+            todos.clear();
+            for (slot_t otro = 0; otro != cantidad_nodos; ++otro)
+            {
+                if (otro != p)
+                    todos.push_back({distancias.entre(p, otro), otro});
+            }
+            std::size_t const cuantos = (std::min)(k, todos.size());
+            std::partial_sort( todos.begin(), todos.begin() + cuantos, todos.end(), closer );
+
+            for (std::size_t i = 0; i != cuantos; ++i)
+                grafo[p].push_back(todos[i].slot);
+        }
+    }
+
+    if (estadisticas)
+    {
+        *estadisticas = {};
+        estadisticas->distancias_calculadas = cantidad_nodos * (cantidad_nodos ? cantidad_nodos - 1 : 0);
+    }
+
     return grafo;
 }
 
@@ -119,16 +164,25 @@ std::vector<std::vector<slot_t>> grafo_denso_nn_descent(std::size_t cantidad_nod
     EstadisticasGrafoDenso registro;
     registro.con_nn_descent = true;
 
+    /*
     std::mt19937 azar(parametros.semilla);
     std::vector<detalle_nn_descent::ListaKnn> listas(cantidad_nodos);
 
     auto distancia = [&](slot_t a, slot_t b) {
         ++registro.distancias_calculadas;
         return distancias.entre(a, b);
+    };*/
+
+    std::vector<detalle_nn_descent::ListaKnn> listas(cantidad_nodos);
+    std::atomic<std::size_t> contador_distancias{0};
+
+    auto distancia = [&](slot_t a, slot_t b) {
+        contador_distancias.fetch_add(1, std::memory_order_relaxed);
+        return distancias.entre(a, b);
     };
 
     // paso 1: K vecinos al azar para cada nodo
-    for (slot_t v = 0; v != cantidad_nodos; ++v)
+    /*for (slot_t v = 0; v != cantidad_nodos; ++v)
     {   
         while (listas[v].size() < k)
         {
@@ -136,11 +190,26 @@ std::vector<std::vector<slot_t>> grafo_denso_nn_descent(std::size_t cantidad_nod
             if (otro != v)
                 detalle_nn_descent::intentar_insertar(listas[v], k, distancia(v, otro), otro);
         }
+    }*/
+    {
+        #pragma omp parallel for schedule(dynamic, 256)
+        for (std::int64_t v = 0; v < static_cast<std::int64_t>(cantidad_nodos); ++v)
+        {
+            std::mt19937 azar(parametros.semilla + static_cast<unsigned>(v));
+            while (listas[v].size() < k)
+            {
+                slot_t const otro = static_cast<slot_t>(azar() % cantidad_nodos);
+                if (otro != v)
+                    detalle_nn_descent::intentar_insertar( listas[v], k, distancia(v, otro), otro );
+            }
+        }
     }
 
     std::size_t const muestra = (std::max)( std::size_t{1}, (std::size_t)( parametros.muestreo * (float)(k) ) );
     
     double const minimo_de_cambios = parametros.umbral_convergencia * (double)(cantidad_nodos) * (double)(k);
+
+    std::vector<std::mutex> candados(65536);
 
     // paso 2 local join
     for (std::size_t ronda = 0; ronda != parametros.iteraciones_maximas; ++ronda) {
@@ -148,6 +217,7 @@ std::vector<std::vector<slot_t>> grafo_denso_nn_descent(std::size_t cantidad_nod
         // separar nuevos y viejos
         std::vector< std::vector<slot_t> > nuevos(cantidad_nodos), viejos(cantidad_nodos);
 
+        /*
         for (slot_t v = 0; v != cantidad_nodos; ++v)
         {            
             std::vector<std::size_t> posiciones_nuevas;
@@ -167,7 +237,33 @@ std::vector<std::vector<slot_t>> grafo_denso_nn_descent(std::size_t cantidad_nod
                 nuevos[v].push_back(listas[v][i].slot);
                 listas[v][i].nuevo = false;
             }
+        }*/
+        {
+            #pragma omp parallel for schedule(dynamic, 256)
+            for (std::int64_t v = 0; v < static_cast<std::int64_t>(cantidad_nodos); ++v)
+            {
+                std::mt19937 azar(parametros.semilla + static_cast<unsigned>(v) + static_cast<unsigned>(ronda + 1) * 2654435761u);
+                std::vector<std::size_t> posiciones_nuevas;
+                for (std::size_t i = 0; i != listas[v].size(); ++i)
+                {
+                    if (listas[v][i].nuevo)
+                        posiciones_nuevas.push_back(i);
+                    else
+                        viejos[v].push_back(listas[v][i].slot);
+                }
+
+                std::shuffle( posiciones_nuevas.begin(), posiciones_nuevas.end(), azar );
+                if (posiciones_nuevas.size() > muestra)
+                    posiciones_nuevas.resize(muestra);
+
+                for (std::size_t i : posiciones_nuevas)
+                {
+                    nuevos[v].push_back(listas[v][i].slot);
+                    listas[v][i].nuevo = false;
+                }
+            }
         }
+        
 
         // vecinos inversos
         std::vector<std::vector<slot_t>> nuevos_inversos(cantidad_nodos), viejos_inversos(cantidad_nodos);
@@ -180,8 +276,10 @@ std::vector<std::vector<slot_t>> grafo_denso_nn_descent(std::size_t cantidad_nod
                 viejos_inversos[u].push_back(v);
         }
 
-        for (slot_t v = 0; v != cantidad_nodos; ++v)
+        #pragma omp parallel for schedule(dynamic, 256)
+        for (std::int64_t v = 0; v < static_cast<std::int64_t>(cantidad_nodos); ++v)
         {
+            std::mt19937 azar(parametros.semilla * 31u + static_cast<unsigned>(v) + static_cast<unsigned>(ronda + 1) * 40503u);
             detalle_nn_descent::muestrear(nuevos_inversos[v], muestra, azar);
             detalle_nn_descent::muestrear(viejos_inversos[v], muestra, azar);
             
@@ -192,20 +290,27 @@ std::vector<std::vector<slot_t>> grafo_denso_nn_descent(std::size_t cantidad_nod
             detalle_nn_descent::quitar_repetidos(viejos[v]);
         }
 
-        // local join
-        std::size_t cambios = 0;
+        // local join en paralelo
+        std::int64_t cambios = 0, calculadas = 0;
 
-        auto presentar = [&](slot_t a, slot_t b) {
-            if (a == b)
-                return;
-            distance_t const d = distancia(a, b);
-            if (detalle_nn_descent::intentar_insertar(listas[a], k, d, b))
-                ++cambios;
-            if (detalle_nn_descent::intentar_insertar(listas[b], k, d, a))
-                ++cambios;
-        };
+        #pragma omp parallel for schedule(dynamic, 64) reduction(+ : cambios, calculadas)
+        for (std::int64_t v = 0; v < static_cast<std::int64_t>(cantidad_nodos); ++v)
+        {
+            auto meter = [&](slot_t destino, slot_t otro, distance_t d) {
+                std::lock_guard<std::mutex> candado(candados[destino % candados.size()]);
+                return detalle_nn_descent::intentar_insertar(listas[destino], k, d, otro);
+            };
+            auto presentar = [&](slot_t a, slot_t b) {
+                if (a == b)
+                    return;
+                distance_t const d = distancias.entre(a, b); // fuera del candado
+                ++calculadas;
+                if (meter(a, b, d))
+                    ++cambios;
+                if (meter(b, a, d))
+                    ++cambios;
+            };
 
-        for (slot_t v = 0; v != cantidad_nodos; ++v) {
             auto const& n = nuevos[v];
             for (std::size_t i = 0; i != n.size(); ++i)
                 for (std::size_t j = i + 1; j != n.size(); ++j)
@@ -213,24 +318,32 @@ std::vector<std::vector<slot_t>> grafo_denso_nn_descent(std::size_t cantidad_nod
             for (slot_t a : n)
                 for (slot_t b : viejos[v])
                     presentar(a, b);             // nuevo - viejo
-            // viejo - viejo ya se presentaron siendo nuevos
         }
+        contador_distancias += static_cast<std::size_t>(calculadas);
 
         registro.iteraciones = ronda + 1;
-        registro.cambios_por_iteracion.push_back(cambios);
+        registro.cambios_por_iteracion.push_back(static_cast<std::size_t>(cambios));
         if ( (double)(cambios) < minimo_de_cambios )
             break;
     }
 
     // paso 3 devolver solo los slots
-    std::vector<std::vector<slot_t>> grafo(cantidad_nodos);
     
+    std::vector<std::vector<slot_t>> grafo(cantidad_nodos);
+    /*
     for (slot_t v = 0; v != cantidad_nodos; ++v)
+    {
+        for (detalle_nn_descent::VecinoMarcado const& vecino : listas[v])
+            grafo[v].push_back(vecino.slot);
+    }*/
+    #pragma omp parallel for schedule(static)
+    for (std::int64_t v = 0; v < static_cast<std::int64_t>(cantidad_nodos); ++v)
     {
         for (detalle_nn_descent::VecinoMarcado const& vecino : listas[v])
             grafo[v].push_back(vecino.slot);
     }
 
+    registro.distancias_calculadas = contador_distancias.load();
     if (estadisticas)
         *estadisticas = std::move(registro);
     return grafo;

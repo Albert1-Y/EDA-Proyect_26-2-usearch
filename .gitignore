@@ -103,4 +103,5 @@ csharp/packages
 
 prueba_alpha_cg/build/
 prueba.usearch
-prueba_alpha_cg/
+prueba_alpha_cg/datos/
+prueba_alpha_cg/resultados/
