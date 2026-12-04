@@ -393,8 +393,13 @@ class AlphaCGBackend {
     void fase3_podar_cada_nodo(std::vector<std::vector<slot_t>> const& grafo_denso,
                                Distancias const& distancias, DistanciaEntre& distancia_entre)
     {
-        for (slot_t p = 0; p != cantidad_slots_; ++p)
+        /*for (slot_t p = 0; p != cantidad_slots_; ++p)
+        {*/
+        #pragma omp parallel for schedule(dynamic, 64)
+        for (std::int64_t i = 0; i < static_cast<std::int64_t>(cantidad_slots_); ++i)
         {
+            slot_t const p = static_cast<slot_t>(i);
+            
             auto const distancia_a_p = [&](slot_t slot) { return distancias.entre(p, slot); };
             std::vector<Neighbor> candidatos = recorrer_beam(entrada_, parametros_.ancho_beam_construccion,
                                                              grafo_denso, distancia_a_p);
