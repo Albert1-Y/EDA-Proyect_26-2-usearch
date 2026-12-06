@@ -83,8 +83,14 @@ std::vector<Neighbor> recorrer_beam(slot_t entrada, std::size_t ancho,
     };
 
     std::vector<EnBeam> beam;
-    std::vector<char> ya_visto( grafo.size(), 0 );
     std::vector<Neighbor> visitados;
+
+    // marcas de visitado: un arreglo por hilo que se reutiliza entre llamadas.
+    // Crear n bytes en cada busqueda costaba mas que la busqueda misma con n grande.
+    // Al final solo se limpian las posiciones marcadas (las de `visitados`).
+    thread_local std::vector<char> ya_visto;
+    if (ya_visto.size() < grafo.size())
+        ya_visto.resize(grafo.size(), 0);
 
     auto visitar = [&](slot_t slot)
     {
@@ -138,6 +144,9 @@ std::vector<Neighbor> recorrer_beam(slot_t entrada, std::size_t ancho,
                 visitar(vecino);
         }
     }
+
+    for (Neighbor const& nodo : visitados) // dejar el arreglo limpio para la proxima llamada
+        ya_visto[nodo.slot] = 0;
     return visitados;
 }
 

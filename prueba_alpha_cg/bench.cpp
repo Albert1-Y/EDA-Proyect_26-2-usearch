@@ -2,6 +2,7 @@
 // El mismo codigo genera bench_hnsw y bench_alpha_cg (-DUSEARCH_USE_ALPHA_CG=1).
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
@@ -14,6 +15,10 @@
 
 #include <usearch/index_dense.hpp>
 
+#if USEARCH_USE_ALPHA_CG
+#include <omp.h>
+#endif
+
 using namespace unum::usearch;
 
 #if USEARCH_USE_ALPHA_CG
@@ -24,24 +29,44 @@ static char const* const GRAFO = "HNSW";
 
 static char const* const AYUDA =
     "Uso: bench --base base.fvecs --consultas query.fvecs [opciones]\n"
-    "  --gt archivo.ivecs   vecinos exactos (si falta, se calculan)\n"
-    "  --n 100000           usar solo las primeras n filas de la base\n"
-    "  --nq 1000            usar solo las primeras nq consultas\n"
-    "  --M 32               vecinos por nodo\n"
-    "  --ef 16,32,64,128    anchos de busqueda a probar\n"
-    "  --k 10               vecinos pedidos\n"
-    "  --metrica l2         l2 o cos\n"
-    "  --guardar x.usearch  guardar el indice construido\n"
-    "  --cargar x.usearch   cargar un indice guardado (no construye)\n"
-    "  --csv res.csv        agregar los resultados a un CSV\n";
+    "  --gt archivo.ivecs     vecinos exactos (si falta, se calculan)\n"
+    "  --nombre sift1m        nombre del dataset para el CSV\n"
+    "  --n 100000             usar solo las primeras n filas de la base\n"
+    "  --nq 1000              usar solo las primeras nq consultas\n"
+    "  --M 32                 vecinos por nodo\n"
+    "  --ef 16,32,64,128      anchos de busqueda a probar\n"
+    "  --ef-rango 50:2000:50  o bien: n valores geometricos entre a y b\n"
+    "  --k 10                 vecinos pedidos\n"
+    "  --metrica l2           l2 o cos\n"
+    "  --guardar x.usearch    guardar el indice construido\n"
+    "  --cargar x.usearch     cargar un indice guardado (no construye)\n"
+    "  --csv res.csv          agregar los resultados a un CSV\n";
 
 // ---------------- opciones ----------------
 
 struct Opciones {
-    std::string base, consultas, gt, metrica = "l2", guardar, cargar, csv;
+    std::string base, consultas, gt, nombre, metrica = "l2", guardar, cargar, csv;
     std::size_t n = 0, nq = 0, M = 32, k = 10; // n = 0 y nq = 0: todo el archivo
     std::vector<std::size_t> ef = {16, 32, 64, 128, 256};
 };
+
+// n valores entre a y b con razon constante (redondeados y sin repetir)
+static std::vector<std::size_t> rango_geometrico(std::string const& texto) {
+    std::size_t a = 0, b = 0, n = 0;
+    char separador1 = 0, separador2 = 0;
+    std::stringstream lector(texto);
+    if (!(lector >> a >> separador1 >> b >> separador2 >> n) || separador1 != ':' || separador2 != ':' || !a ||
+        b < a || n < 2)
+        throw std::runtime_error("--ef-rango debe ser a:b:n, con 0 < a <= b y n >= 2");
+    std::vector<std::size_t> valores;
+    double const razon = std::pow(double(b) / double(a), 1.0 / double(n - 1));
+    for (std::size_t i = 0; i != n; ++i) {
+        std::size_t const valor = static_cast<std::size_t>(std::llround(double(a) * std::pow(razon, double(i))));
+        if (valores.empty() || valor > valores.back())
+            valores.push_back(valor);
+    }
+    return valores;
+}
 
 static Opciones leer_opciones(int argc, char** argv) {
     Opciones o;
@@ -53,6 +78,7 @@ static Opciones leer_opciones(int argc, char** argv) {
         if (nombre == "--base") o.base = valor;
         else if (nombre == "--consultas") o.consultas = valor;
         else if (nombre == "--gt") o.gt = valor;
+        else if (nombre == "--nombre") o.nombre = valor;
         else if (nombre == "--metrica") o.metrica = valor;
         else if (nombre == "--guardar") o.guardar = valor;
         else if (nombre == "--cargar") o.cargar = valor;
@@ -61,6 +87,7 @@ static Opciones leer_opciones(int argc, char** argv) {
         else if (nombre == "--nq") o.nq = std::stoull(valor);
         else if (nombre == "--M") o.M = std::stoull(valor);
         else if (nombre == "--k") o.k = std::stoull(valor);
+        else if (nombre == "--ef-rango") o.ef = rango_geometrico(valor);
         else if (nombre == "--ef") {
             o.ef.clear();
             std::stringstream lista(valor);
@@ -75,6 +102,8 @@ static Opciones leer_opciones(int argc, char** argv) {
         throw std::runtime_error("--metrica debe ser l2 o cos");
     if (!o.k || o.ef.empty())
         throw std::runtime_error("--k y --ef no pueden estar vacios");
+    if (o.nombre.empty())
+        o.nombre = std::filesystem::path(o.base).stem().string();
     return o;
 }
 
@@ -139,10 +168,17 @@ static void ejecutar(Opciones const& o) {
     Matriz<float> const consultas = leer_vecs<float>(o.consultas, o.nq);
     if (base.columnas != consultas.columnas)
         throw std::runtime_error("la base y las consultas tienen distinta dimension");
-    std::printf("[%s] base %zu x %zu | consultas %zu\n", GRAFO, base.filas, base.columnas, consultas.filas);
+    std::printf("[%s] %s: base %zu x %zu | consultas %zu | k %zu\n", GRAFO, o.nombre.c_str(), base.filas,
+                base.columnas, consultas.filas, o.k);
+
+#if USEARCH_USE_ALPHA_CG
+    int const hilos_indexado = omp_get_max_threads();
+#else
+    int const hilos_indexado = 1; // add() de HNSW se llama en un solo hilo
+#endif
 
     index_dense_t indice;
-    double segundos_add = 0, segundos_build = 0;
+    double segundos_indexado = 0;
     if (!o.cargar.empty()) {
         auto cargado = index_dense_t::make(o.cargar.c_str());
         revisar(cargado, "cargar");
@@ -160,19 +196,23 @@ static void ejecutar(Opciones const& o) {
         indice = std::move(creado.index);
         indice.reserve(base.filas);
 
+        // copy_vector = false: el indice usa los vectores de `base` sin copiarlos (ahorra memoria)
         auto inicio = std::chrono::steady_clock::now();
         for (std::size_t i = 0; i != base.filas; ++i) // la clave es el numero de fila
-            revisar(indice.add(i, base.fila(i)), "add");
-        segundos_add = segundos_desde(inicio);
+            revisar(indice.add(i, base.fila(i), index_dense_t::any_thread(), false), "add");
+        double const segundos_add = segundos_desde(inicio);
         std::printf("add:   %.2f s\n", segundos_add);
+        segundos_indexado = segundos_add;
 
 #if USEARCH_USE_ALPHA_CG
         inicio = std::chrono::steady_clock::now();
         if (auto error = indice.build())
             throw std::runtime_error(std::string("build: ") + error.release());
-        segundos_build = segundos_desde(inicio);
-        std::printf("build: %.2f s\n", segundos_build);
+        double const segundos_build = segundos_desde(inicio);
+        std::printf("build: %.2f s (%d hilos)\n", segundos_build, hilos_indexado);
+        segundos_indexado += segundos_build;
 #endif
+        std::fflush(stdout);
         if (!o.guardar.empty()) {
             revisar(indice.save(o.guardar.c_str()), "guardar");
             std::printf("indice guardado en %s\n", o.guardar.c_str());
@@ -180,10 +220,9 @@ static void ejecutar(Opciones const& o) {
     }
 
     // Vecinos exactos: del archivo, o calculados con la busqueda exacta del propio indice.
-    // El archivo solo sirve si se usa la base completa y distancia L2.
+    // El archivo solo sirve si se usa la base completa.
     std::vector<std::vector<default_key_t>> exactos(consultas.filas);
-    bool usar_archivo = !o.gt.empty() && !o.n && o.metrica == "l2";
-    if (usar_archivo) {
+    if (!o.gt.empty() && !o.n) {
         Matriz<std::int32_t> const gt = leer_vecs<std::int32_t>(o.gt, consultas.filas);
         if (gt.filas < consultas.filas || gt.columnas < o.k)
             throw std::runtime_error("el groundtruth tiene menos filas o columnas de las necesarias");
@@ -206,16 +245,21 @@ static void ejecutar(Opciones const& o) {
         if (!csv)
             throw std::runtime_error("no se pudo escribir " + o.csv);
         if (nuevo)
-            csv << "grafo,base,n,M,k,ef,recall,ndc,nodos,qps,seg_add,seg_build\n";
+            csv << "metodo,dataset,n,dim,metrica,M,k,ef,recall,ndc,nodos,qps,latencia_ms,seg_indexado,hilos_indexado\n";
     }
 
-    std::printf("\n%6s %10s %12s %10s %10s\n", "ef", "recall", "distancias", "nodos", "QPS");
+    // calentamiento: algunas busquedas sin medir, para que los datos ya esten en cache
+    indice.change_expansion_search(o.ef.front());
+    for (std::size_t i = 0; i != (std::min)(consultas.filas, std::size_t{200}); ++i)
+        buscar(indice, consultas.fila(i), o.k, false);
+
+    std::printf("\n%6s %10s %12s %10s %10s %12s\n", "ef", "recall", "distancias", "nodos", "QPS", "latencia_ms");
     for (std::size_t ef : o.ef) {
         indice.change_expansion_search(ef);
         std::vector<std::vector<default_key_t>> hallados(consultas.filas);
         std::size_t distancias = 0, nodos = 0;
         auto const inicio = std::chrono::steady_clock::now();
-        for (std::size_t i = 0; i != consultas.filas; ++i)
+        for (std::size_t i = 0; i != consultas.filas; ++i) // un solo hilo, una consulta a la vez
             hallados[i] = buscar(indice, consultas.fila(i), o.k, false, &distancias, &nodos);
         double const segundos = segundos_desde(inicio);
 
@@ -228,11 +272,17 @@ static void ejecutar(Opciones const& o) {
         }
         double const q = static_cast<double>(consultas.filas);
         double const recall = static_cast<double>(aciertos) / static_cast<double>(total);
-        std::printf("%6zu %10.4f %12.0f %10.1f %10.0f\n", ef, recall, distancias / q, nodos / q, q / segundos);
-        if (csv)
-            csv << GRAFO << ',' << std::filesystem::path(o.base).filename().string() << ',' << base.filas << ','
+        double const latencia_ms = 1000.0 * segundos / q;
+        std::printf("%6zu %10.4f %12.0f %10.1f %10.0f %12.4f\n", ef, recall, distancias / q, nodos / q, q / segundos,
+                    latencia_ms);
+        std::fflush(stdout);
+        if (csv) {
+            csv << GRAFO << ',' << o.nombre << ',' << base.filas << ',' << base.columnas << ',' << o.metrica << ','
                 << indice.connectivity() << ',' << o.k << ',' << ef << ',' << recall << ',' << distancias / q << ','
-                << nodos / q << ',' << q / segundos << ',' << segundos_add << ',' << segundos_build << '\n';
+                << nodos / q << ',' << q / segundos << ',' << latencia_ms << ',' << segundos_indexado << ','
+                << hilos_indexado << '\n';
+            csv.flush();
+        }
     }
 }
 
